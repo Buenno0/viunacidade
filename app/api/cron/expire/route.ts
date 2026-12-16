@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { allPaths, remove } from "@/lib/server/storage";
 import { adminClient } from "@/lib/server/supabase";
 
@@ -5,9 +6,15 @@ import { adminClient } from "@/lib/server/supabase";
 // (GitHub Actions, cron-job.org, EventBridge...) enviando
 // "Authorization: Bearer $CRON_SECRET". O mapa já esconde os posts vencidos
 // sozinho; aqui é só para apagar foto e miniatura de onde elas moram.
+function validCronAuth(header: string | null, secret: string | undefined) {
+  if (!secret || !header) return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(`Bearer ${secret}`);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export async function GET(request: Request) {
-  const secret = process.env.CRON_SECRET;
-  if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
+  if (!validCronAuth(request.headers.get("authorization"), process.env.CRON_SECRET)) {
     return new Response("Unauthorized", { status: 401 });
   }
 

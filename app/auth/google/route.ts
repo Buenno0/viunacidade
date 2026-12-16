@@ -18,8 +18,12 @@ async function sha256Hex(s: string) {
   return Buffer.from(hash).toString("hex");
 }
 
+function siteOrigin(request: Request) {
+  return process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "") || new URL(request.url).origin;
+}
+
 function back(request: Request, ok: boolean) {
-  const url = new URL("/mapa", request.url);
+  const url = new URL("/mapa", siteOrigin(request));
   if (!ok) url.searchParams.set("login", "erro");
   // 303: o navegador troca o POST do Google por um GET
   return NextResponse.redirect(url, 303);
@@ -32,7 +36,7 @@ export async function GET(request: Request) {
   const auth = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   auth.search = new URLSearchParams({
     client_id: CLIENT_ID,
-    redirect_uri: new URL("/auth/google", request.url).toString(),
+    redirect_uri: new URL("/auth/google", siteOrigin(request)).toString(),
     response_type: "id_token",
     response_mode: "form_post",
     scope: "openid email profile",

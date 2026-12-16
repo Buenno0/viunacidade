@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { adminClient } from "@/lib/server/supabase";
 import { alertsForCity, fetchAlerts } from "@/lib/server/inmet";
 import { notifyAlert } from "@/lib/server/push";
@@ -8,9 +9,15 @@ import { notifyAlert } from "@/lib/server/push";
 // A cada volta: busca os avisos ativos do INMET, guarda os que valem para
 // cada cidade atendida, apaga os que o INMET cancelou e manda o push dos
 // graves. Quem decide o que merece push é o banco, não esta rota.
+function validCronAuth(header: string | null, secret: string | undefined) {
+  if (!secret || !header) return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(`Bearer ${secret}`);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export async function GET(request: Request) {
-  const secret = process.env.CRON_SECRET;
-  if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
+  if (!validCronAuth(request.headers.get("authorization"), process.env.CRON_SECRET)) {
     return new Response("Unauthorized", { status: 401 });
   }
 
