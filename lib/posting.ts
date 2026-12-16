@@ -1,19 +1,26 @@
 import { getSupabase } from "./supabase/client";
-import { THUMB_SUFFIX } from "./media";
 import type { Category } from "./categories";
 import type { PreparedPhoto } from "./image/compress";
 
-type PresignedPost = { url: string; fields: Record<string, string> };
+type SignedUploadTarget = { path: string; token: string };
+type UploadsResponse = {
+  provider: "supabase-signed";
+  bucket: string;
+  photo: SignedUploadTarget;
+  thumb: SignedUploadTarget;
+  error?: string;
+};
 type Where = { lat: number; lng: number };
 type Details = Where & { category: Category; caption: string; keepHistory?: boolean };
 
 // O caminho de uma postagem, do navegador, com envio antecipado:
 // 1. startDraft, logo depois da foto: create_post reserva o caminho (como
-//    rascunho) e a foto e a miniatura sobem em segundo plano, enquanto a
-//    pessoa escolhe a categoria e escreve a legenda
+//    rascunho) e a foto e a miniatura sobem em segundo plano para o bucket
+//    privado posts-uploads via URL assinada, enquanto a pessoa escolhe a
+//    categoria e escreve a legenda
 // 2. publishDraft, no toque em Publicar: update_draft confirma categoria,
 //    legenda, histórico e a posição mais recente; /api/posts/[id]/publish faz
-//    a moderação e publica no servidor
+//    a moderação/desfoque e grava apenas a cópia segura no bucket público
 // 3. discardDraft, se a pessoa tirar outra foto ou desistir
 
 async function authHeader() {
@@ -36,8 +43,8 @@ export async function startDraft(where: Where, photo: PreparedPhoto, requestId: 
     p_keep_history: false,
   });
   if (error) throw error;
-  const { id, photo_path } = data as { id: string; photo_path: string };
-  await upload(id, photo_path, photo, auth);
+  const { id } = data as { id: string; photo_path: string };
+  await upload(id, photo, auth);
   return id;
 }
 
@@ -77,23 +84,23 @@ export async function submitPost(
     p_keep_history: Boolean(d.keepHistory),
   });
   if (error) throw error;
-  const { id, photo_path } = data as { id: string; photo_path: string };
+  const { id } = data as { id: string; photo_path: string };
   onStep("Enviando a foto…");
-  await upload(id, photo_path, d, auth);
+  await upload(id, d, auth);
   onStep("Publicando…");
   return publish(id, auth);
 }
 
-async function upload(id: string, photoPath: string, photo: PreparedPhoto, auth: Record<string, string>) {
-  const targets = await fetch(`/api/posts/${id}/uploads`, { method: "POST", headers: auth }).then((r) => r.json());
-  if (targets.provider === "s3") {
-    await Promise.all([uploadToS3(targets.photo as PresignedPost, photo.photo), uploadToS3(targets.thumb as PresignedPost, photo.thumb)]);
-    return;
+async function upload(id: string, photo: PreparedPhoto, auth: Record<string, string>) {
+  const res = await fetch(`/api/posts/${id}/uploads`, { method: "POST", headers: auth });
+  const targets = (await res.json().catch(() => ({}))) as Partial<UploadsResponse>;
+  if (!res.ok || targets.provider !== "supabase-signed" || !targets.bucket || !targets.photo || !targets.thumb) {
+    throw new Error(targets.error ?? `Falha ao preparar o envio da foto (${res.status})`);
   }
-  const bucket = getSupabase().storage.from("posts");
+  const bucket = getSupabase().storage.from(targets.bucket);
   const [a, b] = await Promise.all([
-    bucket.upload(photoPath, photo.photo, { contentType: photo.photo.type, upsert: false }),
-    bucket.upload(photoPath + THUMB_SUFFIX, photo.thumb, { contentType: photo.thumb.type, upsert: false }),
+    bucket.uploadToSignedUrl(targets.photo.path, targets.photo.token, photo.photo, { contentType: photo.photo.type }),
+    bucket.uploadToSignedUrl(targets.thumb.path, targets.thumb.token, photo.thumb, { contentType: photo.thumb.type }),
   ]);
   if (a.error || b.error) throw a.error ?? b.error;
 }
@@ -142,12 +149,4 @@ export async function blurredPreview(thumb: Blob): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-async function uploadToS3({ url, fields }: PresignedPost, blob: Blob) {
-  const form = new FormData();
-  for (const [k, v] of Object.entries(fields)) form.append(k, v); // inclui o Content-Type assinado
-  form.append("file", blob); // o arquivo tem que ser o último campo
-  const res = await fetch(url, { method: "POST", body: form });
-  if (!res.ok) throw new Error(`Falha no envio da foto (${res.status})`);
 }

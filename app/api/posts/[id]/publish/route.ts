@@ -3,36 +3,43 @@ import { after } from "next/server";
 import type { Category } from "@/lib/categories";
 import { THUMB_SUFFIX } from "@/lib/media";
 import { blurAreas, checkImage } from "@/lib/server/blur";
-import { claudeEnabled, reviewWithClaude } from "@/lib/server/claudeReview";
 import { inspect, isLocalQueueFull, type ModerationResult } from "@/lib/server/moderation";
 import { notifyPost } from "@/lib/server/push";
-import { exists, originalPath, readBytes, remove, writeBytes } from "@/lib/server/storage";
+import { originalPath, readOriginalBytes, removeOriginals, uploadExists, writeBytes } from "@/lib/server/storage";
 import { adminClient, ownPendingPost, userFromRequest } from "@/lib/server/supabase";
 
-// A análise roda depois da resposta: dá tempo mesmo com a AWS lenta
 export const maxDuration = 60;
 
 const WITH_MODERATION = (process.env.MODERATION_PROVIDER ?? "none") !== "none";
-// Com qualquer uma das moderações, a análise roda em segundo plano
-const ASYNC = WITH_MODERATION || claudeEnabled;
+const ASYNC = WITH_MODERATION;
 
-// Último passo da postagem. Com o Rekognition, a resposta volta na hora
-// ("processing") e o resto acontece em segundo plano: moderação, rostos e
-// placas desfocados numa cópia nova (caminho novo, para nenhum cache servir a
-// original), a original apagada e o post publicado. Quem postou vê o pin como
-// "processando" e o app pergunta o resultado. É o único caminho até "published".
-// A original fica em up/ (o CDN não serve) e só sai de lá depois de refeita.
+// Último passo da postagem. A resposta volta na hora ("processing") e o resto
+// acontece em segundo plano: a foto original é lida do bucket privado
+// posts-uploads, passa pela moderação e desfoque (rostos e placas), é gravada
+// em caminho novo aleatório no bucket público posts e a original é apagada.
 export async function POST(request: Request, ctx: RouteContext<"/api/posts/[id]/publish">) {
   const user = await userFromRequest(request);
   if (!user) return new Response("Unauthorized", { status: 401 });
   const { id } = await ctx.params;
   const post = await ownPendingPost(id, user.id);
   if (!post) return Response.json({ error: "Post não encontrado" }, { status: 404 });
-  if (!(await exists(originalPath(post.photo_path)))) return Response.json({ error: "A foto ainda não foi enviada" }, { status: 409 });
+  if (!(await uploadExists(originalPath(post.photo_path)))) {
+    return Response.json({ error: "A foto ainda não foi enviada" }, { status: 409 });
+  }
 
   if (!ASYNC) {
-    // Local, sem moderação: publica direto
-    const status = await finalize(id, { approved: true, provider: "none", labels: [], faces: 0, plates: 0 }, null);
+    // Ambiente local sem moderação: ainda assim passa por blurAreas(..., []) para
+    // remover EXIF e mover do bucket privado para o público
+    const original = originalPath(post.photo_path);
+    const bytes = await readOriginalBytes(original);
+    const safe = await blurAreas(bytes, []);
+    const photoPath = `${post.photo_path}-${randomBytes(8).toString("hex")}`;
+    await Promise.all([
+      writeBytes(photoPath, safe.photo, safe.photoType),
+      writeBytes(photoPath + THUMB_SUFFIX, safe.thumb, "image/webp"),
+    ]);
+    const status = await finalize(id, { approved: true, provider: "none", labels: [], faces: 0, plates: 0 }, photoPath);
+    await dropOriginal(original);
     return Response.json({ status });
   }
 
@@ -60,7 +67,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/posts/[id]/
 async function processPhoto(id: string, path: string) {
   const original = originalPath(path);
   try {
-    const bytes = await readBytes(original);
+    const bytes = await readOriginalBytes(original);
     const bad = await checkImage(bytes);
     if (bad) {
       await finalize(id, { approved: false, provider: "formato", labels: [{ name: bad, confidence: 100 }], faces: 0, plates: 0 }, null);
@@ -72,39 +79,26 @@ async function processPhoto(id: string, path: string) {
     // restaurar) sem nunca ver nem publicar a original. O endereço novo é
     // aleatório, sem relação com o id do post.
     const safe = await blurAreas(bytes, boxes);
-    // O Claude vê a foto já desfocada (rostos e placas não saem daqui), e só se
-    // o Rekognition aprovou: recusada já está, não precisa pagar outra análise
-    if (claudeEnabled && result.approved) {
-      const { data: post } = await adminClient().from("posts").select("category, caption").eq("id", id).single();
-      if (post) {
-        result.claude = await reviewWithClaude(safe.photo, post as { category: Category; caption: string | null });
-        result.approved = result.claude.approved;
-      }
-    }
     const photoPath = `${path}-${randomBytes(8).toString("hex")}`;
     await Promise.all([
       writeBytes(photoPath, safe.photo, safe.photoType),
       writeBytes(photoPath + THUMB_SUFFIX, safe.thumb, "image/webp"),
     ]);
-    // Esquenta o CDN: a primeira busca de um endereço novo vai até o S3 (EUA) e
-    // leva segundos. Pedindo daqui (a função roda em São Paulo), a cópia fica
-    // no ponto do CloudFront que atende a cidade antes de o pin aparecer.
     await finalize(id, result, photoPath);
     await dropOriginal(original);
   } catch (e) {
-    // Sem checagem, nada publica: o post fica pendente (a original segue em
-    // up/, fora do CDN) e a limpeza o encerra
+    // Sem checagem, nada publica: o post fica pendente (a original segue no
+    // bucket privado posts-uploads, inacessível pela web) e a limpeza o encerra
     console.error("processamento da foto falhou", e);
     await adminClient().from("posts").update({ moderation: { processing: false, failed: true } }).eq("id", id);
   }
 }
 
-// A original (com rostos) não fica guardada. Se apagar falhar, a limpeza de
-// posts vencidos tenta de novo (allPaths inclui up/)
+// A original (com rostos/placas/EXIF) não fica guardada. Se apagar falhar,
+// a limpeza de posts vencidos tenta de novo nos dois buckets.
 async function dropOriginal(original: string) {
-  await remove([original, original + THUMB_SUFFIX]).catch((e) => console.error("apagar original falhou", e));
+  await removeOriginals([original, original + THUMB_SUFFIX]).catch((e) => console.error("apagar original falhou", e));
 }
-
 
 async function finalize(id: string, result: ModerationResult, photoPath: string | null) {
   const { data: status, error } = await adminClient().rpc("finalize_post", {

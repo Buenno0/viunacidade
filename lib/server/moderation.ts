@@ -1,7 +1,6 @@
 import "server-only";
 import sharp from "sharp";
 import { SHARP_OPTS } from "./blur";
-import type { ClaudeReview } from "./claudeReview";
 
 // MODERATION_PROVIDER=local (sidecar ONNX ARM64 na VPS) ou none.
 const provider = process.env.MODERATION_PROVIDER ?? "none";
@@ -36,7 +35,6 @@ export type ModerationResult = {
   faces: number;
   plates: number;
   ms?: number;
-  claude?: ClaudeReview;
 };
 
 export class LocalQueueFullError extends Error {
