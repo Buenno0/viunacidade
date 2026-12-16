@@ -146,7 +146,50 @@ async function platesOnVehicle(jpeg: Buffer, W: number, H: number, v: BoundingBo
     }));
 }
 
+const LOCAL_URL = process.env.LOCAL_MODERATION_URL ?? "http://127.0.0.1:3001/detect";
+const LOCAL_TIMEOUT_MS = Number(process.env.LOCAL_MODERATION_TIMEOUT_MS ?? 15000);
+
+type LocalDetectResponse = {
+  approved: boolean;
+  labels?: { name: string; parent?: string; confidence: number }[];
+  boxes?: Box[];
+  faces?: number;
+  plates?: number;
+  ms?: number;
+};
+
+async function inspectLocal(bytes: Uint8Array): Promise<{ result: ModerationResult; boxes: Box[] }> {
+  const t0 = Date.now();
+  const jpeg = await sharp(bytes).rotate().jpeg({ quality: 90 }).toBuffer();
+  const res = await fetch(LOCAL_URL, {
+    method: "POST",
+    headers: { "content-type": "image/jpeg" },
+    body: new Uint8Array(jpeg),
+    signal: AbortSignal.timeout(LOCAL_TIMEOUT_MS),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`local moderation HTTP ${res.status}`);
+  const data = (await res.json()) as LocalDetectResponse;
+  const boxes = (data.boxes ?? []).filter(
+    (b) => b && (b.kind === "face" || b.kind === "plate") && b.width > 0 && b.height > 0,
+  );
+  const faces = data.faces ?? boxes.filter((b) => b.kind === "face").length;
+  const plates = data.plates ?? boxes.filter((b) => b.kind === "plate").length;
+  return {
+    result: {
+      approved: Boolean(data.approved),
+      provider: "local",
+      labels: data.labels ?? [],
+      faces,
+      plates,
+      ms: data.ms ?? Date.now() - t0,
+    },
+    boxes,
+  };
+}
+
 export async function inspect(bytes: Uint8Array): Promise<{ result: ModerationResult; boxes: Box[] }> {
+  if (provider === "local") return inspectLocal(bytes);
   if (provider !== "rekognition") return { result: { approved: true, provider, labels: [], faces: 0, plates: 0 }, boxes: [] };
 
   const t0 = Date.now();

@@ -12,9 +12,9 @@ import { adminClient, ownPendingPost, userFromRequest } from "@/lib/server/supab
 // A análise roda depois da resposta: dá tempo mesmo com a AWS lenta
 export const maxDuration = 60;
 
-const WITH_REKOGNITION = (process.env.MODERATION_PROVIDER ?? "none") === "rekognition";
+const WITH_MODERATION = (process.env.MODERATION_PROVIDER ?? "none") !== "none";
 // Com qualquer uma das moderações, a análise roda em segundo plano
-const ASYNC = WITH_REKOGNITION || claudeEnabled;
+const ASYNC = WITH_MODERATION || claudeEnabled;
 
 // Último passo da postagem. Com o Rekognition, a resposta volta na hora
 // ("processing") e o resto acontece em segundo plano: moderação, rostos e
