@@ -4,7 +4,7 @@ import type { Category } from "@/lib/categories";
 import { THUMB_SUFFIX } from "@/lib/media";
 import { blurAreas, checkImage } from "@/lib/server/blur";
 import { claudeEnabled, reviewWithClaude } from "@/lib/server/claudeReview";
-import { inspect, type ModerationResult } from "@/lib/server/moderation";
+import { inspect, isLocalQueueFull, type ModerationResult } from "@/lib/server/moderation";
 import { notifyPost } from "@/lib/server/push";
 import { exists, originalPath, readBytes, remove, writeBytes } from "@/lib/server/storage";
 import { adminClient, ownPendingPost, userFromRequest } from "@/lib/server/supabase";
@@ -34,6 +34,13 @@ export async function POST(request: Request, ctx: RouteContext<"/api/posts/[id]/
     // Local, sem moderação: publica direto
     const status = await finalize(id, { approved: true, provider: "none", labels: [], faces: 0, plates: 0 }, null);
     return Response.json({ status });
+  }
+
+  if (isLocalQueueFull()) {
+    return Response.json(
+      { error: "Muitas fotos sendo processadas agora. Tente novamente em alguns segundos." },
+      { status: 503, headers: { "Retry-After": "5" } },
+    );
   }
 
   // Marca como em processamento (o pin aparece para quem postou). A troca é

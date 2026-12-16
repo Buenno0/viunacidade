@@ -1,11 +1,7 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse } from "next/server";
 
-// Login com Google na mesma guia, sem passar pelo endereço do Supabase.
-// GET leva ao Google; o Google devolve o ID token por POST (form_post) neste
-// mesmo endereço, que precisa estar em "URIs de redirecionamento
-// autorizados" no cliente OAuth. O Supabase confere o token e a sessão sai
-// daqui em cookies, que o cliente do navegador já lê.
 const CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? "";
 const COOKIE = "g_oauth";
 
@@ -22,11 +18,18 @@ function siteOrigin(request: Request) {
   return process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "") || new URL(request.url).origin;
 }
 
-function back(request: Request, ok: boolean) {
+function sameSecret(a: string, b: string) {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+function back(request: Request, ok: boolean, clearCookie = false) {
   const url = new URL("/mapa", siteOrigin(request));
   if (!ok) url.searchParams.set("login", "erro");
-  // 303: o navegador troca o POST do Google por um GET
-  return NextResponse.redirect(url, 303);
+  const res = NextResponse.redirect(url, 303);
+  if (clearCookie) res.cookies.delete({ name: COOKIE, path: "/auth/google" });
+  return res;
 }
 
 export async function GET(request: Request) {
@@ -42,11 +45,9 @@ export async function GET(request: Request) {
     scope: "openid email profile",
     prompt: "select_account",
     state,
-    // O Google recebe o hash; o Supabase recebe o nonce puro e confere
     nonce: await sha256Hex(nonce),
   }).toString();
   const res = NextResponse.redirect(auth);
-  // SameSite=None: a volta é um POST vindo de accounts.google.com
   res.cookies.set(COOKIE, `${state}.${nonce}`, {
     httpOnly: true,
     secure: true,
@@ -58,16 +59,30 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const form = await request.formData();
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return back(request, false, true);
+  }
   const token = form.get("id_token");
+  const formState = form.get("state");
   const [state, nonce] = (request.headers.get("cookie") ?? "")
     .split("; ")
     .find((c) => c.startsWith(`${COOKIE}=`))
     ?.slice(COOKIE.length + 1)
     .split(".") ?? [];
-  if (typeof token !== "string" || !state || !nonce || form.get("state") !== state) return back(request, false);
+  if (
+    typeof token !== "string" ||
+    typeof formState !== "string" ||
+    !state ||
+    !nonce ||
+    !sameSecret(formState, state)
+  ) {
+    return back(request, false, true);
+  }
 
-  const res = back(request, true);
+  const res = back(request, true, true);
   const supabase = createServerClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
     cookies: {
       getAll: () => [],
@@ -77,8 +92,7 @@ export async function POST(request: Request) {
   const { error } = await supabase.auth.signInWithIdToken({ provider: "google", token, nonce });
   if (error) {
     console.error("auth/google", error.message);
-    return back(request, false);
+    return back(request, false, true);
   }
-  res.cookies.delete({ name: COOKIE, path: "/auth/google" });
   return res;
 }

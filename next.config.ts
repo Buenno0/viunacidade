@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   // Vídeos da LP (public/video): um dia de cache no navegador e no CDN, renovando por baixo por mais uma semana.
   // Vídeo refeito com o mesmo nome aparece para todos em até um dia.
   async headers() {

@@ -19,38 +19,46 @@ async function probe(): Promise<CachedHealth> {
     return { ts: Date.now(), status: 503, body: { ok: false, error: "missing_supabase_url" } };
   }
 
-  try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/health`, {
+  const moderation = process.env.MODERATION_PROVIDER ?? "none";
+  const localUrl = (process.env.LOCAL_MODERATION_URL ?? "http://127.0.0.1:3001/detect").replace(/\/detect$/, "/health");
+
+  const [supaRes, blurOk] = await Promise.all([
+    fetch(`${supabaseUrl}/auth/v1/health`, {
       headers: anonKey ? { apikey: anonKey } : undefined,
       signal: AbortSignal.timeout(3000),
       cache: "no-store",
-    });
-    if (!res.ok) {
-      return { ts: Date.now(), status: 503, body: { ok: false, supabase: res.status } };
-    }
+    }).catch(() => null),
+    moderation === "local"
+      ? fetch(localUrl, { signal: AbortSignal.timeout(2000), cache: "no-store" })
+          .then((r) => r.ok)
+          .catch(() => false)
+      : Promise.resolve(undefined),
+  ]);
 
-    const moderation = process.env.MODERATION_PROVIDER ?? "none";
-    let blurOk: boolean | undefined;
-    if (moderation === "local") {
-      const localUrl = (process.env.LOCAL_MODERATION_URL ?? "http://127.0.0.1:3001/detect").replace(/\/detect$/, "/health");
-      blurOk = await fetch(localUrl, { signal: AbortSignal.timeout(2000), cache: "no-store" })
-        .then((r) => r.ok)
-        .catch(() => false);
-    }
-
+  if (!supaRes) {
+    return { ts: Date.now(), status: 503, body: { ok: false, error: "supabase_unreachable", ...(blurOk !== undefined ? { blur: blurOk } : {}) } };
+  }
+  if (!supaRes.ok) {
+    return { ts: Date.now(), status: 503, body: { ok: false, supabase: supaRes.status, ...(blurOk !== undefined ? { blur: blurOk } : {}) } };
+  }
+  if (blurOk === false) {
     return {
       ts: Date.now(),
-      status: 200,
-      body: {
-        ok: true,
-        storage: process.env.STORAGE_PROVIDER ?? "supabase",
-        moderation,
-        ...(blurOk !== undefined ? { blur: blurOk } : {}),
-      },
+      status: 503,
+      body: { ok: false, storage: process.env.STORAGE_PROVIDER ?? "supabase", moderation, blur: false },
     };
-  } catch {
-    return { ts: Date.now(), status: 503, body: { ok: false, error: "supabase_unreachable" } };
   }
+
+  return {
+    ts: Date.now(),
+    status: 200,
+    body: {
+      ok: true,
+      storage: process.env.STORAGE_PROVIDER ?? "supabase",
+      moderation,
+      ...(blurOk !== undefined ? { blur: blurOk } : {}),
+    },
+  };
 }
 
 // Healthcheck leve com cache de 10 s (use ?deep=1 para forçar consulta ao vivo).
