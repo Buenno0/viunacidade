@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { after } from "next/server";
 import type { Category } from "@/lib/categories";
-import { THUMB_SUFFIX, photoUrl, thumbUrl } from "@/lib/media";
+import { THUMB_SUFFIX } from "@/lib/media";
 import { blurAreas, checkImage } from "@/lib/server/blur";
 import { claudeEnabled, reviewWithClaude } from "@/lib/server/claudeReview";
 import { inspect, type ModerationResult } from "@/lib/server/moderation";
@@ -82,7 +82,6 @@ async function processPhoto(id: string, path: string) {
     // Esquenta o CDN: a primeira busca de um endereço novo vai até o S3 (EUA) e
     // leva segundos. Pedindo daqui (a função roda em São Paulo), a cópia fica
     // no ponto do CloudFront que atende a cidade antes de o pin aparecer.
-    if (result.approved) await warmCdn([thumbUrl(photoPath), photoUrl(photoPath)]);
     await finalize(id, result, photoPath);
     await dropOriginal(original);
   } catch (e) {
@@ -99,15 +98,6 @@ async function dropOriginal(original: string) {
   await remove([original, original + THUMB_SUFFIX]).catch((e) => console.error("apagar original falhou", e));
 }
 
-async function warmCdn(urls: string[]) {
-  await Promise.all(
-    urls.map((u) =>
-      fetch(u, { signal: AbortSignal.timeout(4000) })
-        .then((r) => r.arrayBuffer())
-        .catch(() => {}),
-    ),
-  );
-}
 
 async function finalize(id: string, result: ModerationResult, photoPath: string | null) {
   const { data: status, error } = await adminClient().rpc("finalize_post", {
